@@ -44,9 +44,12 @@ import json
 import logging
 import os
 import random
+import re
 import time
+from dataclasses import dataclass, field
 from datetime import date as date_type
 from typing import Any
+from urllib.parse import urlencode
 
 import requests
 from dotenv import load_dotenv
@@ -65,12 +68,20 @@ logger = logging.getLogger(__name__)
 
 RESOURCE_ID = os.getenv(
     "AGMARKNET_RESOURCE_ID",
-    "9ef84268-d588-465a-a308-a864a43d0070",   # updated resource ID
+    "9ef84268-d588-465a-a308-a864a43d0070",   # daily (current-day) resource; not a secret
 )
-API_KEY = os.getenv(
-    "DATA_GOV_IN_API_KEY",
-    "579b464db66ec23bdd0000019caa65074d924b6d6b8473dc337b0bca",
-)
+# Secrets come from the environment only. Never commit a key here.
+API_KEY = os.getenv("DATA_GOV_IN_API_KEY", "")
+
+# Historical endpoint (same API, different resource). Required only when the
+# historical client is used.
+HIST_RESOURCE_ID = os.getenv("AGMARKNET_HIST_RESOURCE_ID", "")
+HIST_API_KEY = os.getenv("AGMARKNET_HIST_API_KEY", "")   # falls back to DATA_GOV_IN_API_KEY
+API_BASE_URL = os.getenv("AGMARKNET_BASE_URL", "https://api.data.gov.in/resource")
+
+# Per-state retry (on top of the HTTP-level retries inside _fetch()).
+STATE_RETRIES: int = int(os.getenv("AGMARKNET_STATE_RETRIES", "3"))
+STATE_RETRY_BACKOFF_S: float = float(os.getenv("AGMARKNET_STATE_RETRY_BACKOFF", "5"))
 
 # Elasticsearch hard ceiling: offset + limit must NOT exceed ES_MAX_WINDOW.
 # Requests violating this return a query_phase_execution_exception error.
@@ -135,6 +146,60 @@ KNOWN_STATES: list[str] = [
     "Uttarakhand",
     "West Bengal",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+_KEY_RE = re.compile(r"(api-key=)[^&\s'\"]+", re.IGNORECASE)
+
+
+def _redact(text: object) -> str:
+    """Strip API keys from any text before it is logged or raised."""
+    return _KEY_RE.sub(r"\1***", str(text))
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """One data.gov.in resource. ``name`` is stored on each row ("daily"/"historical")."""
+    name: str
+    resource_id: str
+    api_key: str = field(repr=False, default="")   # repr=False: never printed
+
+    def url(self, **params: Any) -> str:
+        if not self.api_key:
+            raise RuntimeError(
+                f"No API key configured for the {self.name} endpoint "
+                "(set DATA_GOV_IN_API_KEY / AGMARKNET_HIST_API_KEY)."
+            )
+        if not self.resource_id:
+            raise RuntimeError(f"No resource id configured for the {self.name} endpoint.")
+        query = {"api-key": self.api_key, "format": "json", **params}
+        return f"{API_BASE_URL}/{self.resource_id}?{urlencode(query)}"
+
+
+def daily_endpoint() -> Endpoint:
+    return Endpoint("daily", RESOURCE_ID, API_KEY)
+
+
+def historical_endpoint() -> Endpoint:
+    return Endpoint("historical", HIST_RESOURCE_ID, HIST_API_KEY or API_KEY)
+
+
+@dataclass
+class FetchResult:
+    """Outcome of one date fetch, including what went wrong."""
+    date: str
+    endpoint: str
+    records: list = field(default_factory=list)
+    per_state: dict = field(default_factory=dict)     # api state name -> record count
+    failed_states: dict = field(default_factory=dict)  # state -> error text (hard failures)
+    suspicious_states: list = field(default_factory=list)  # 0 rows but had data the day before
+
+    @property
+    def ok(self) -> bool:
+        return not self.failed_states
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +302,7 @@ def _fetch(url: str) -> dict[str, Any]:
             # Do not burn the full retry budget on permanent client errors.
             if status is not None and 400 <= status < 500 and status != 429:
                 raise RuntimeError(
-                    f"Agmarknet HTTP {status} (non-retryable): {exc}"
+                    f"Agmarknet HTTP {status} (non-retryable): {_redact(exc)}"
                 ) from exc
             wait = _backoff_seconds(attempt, connection_drop=status == 429)
             logger.warning(
@@ -252,7 +317,7 @@ def _fetch(url: str) -> dict[str, Any]:
             wait = _backoff_seconds(attempt, connection_drop=drop)
             logger.warning(
                 "HTTP error on attempt %d/%d (%s) — sleeping %.1f s before retry.",
-                attempt, HTTP_MAX_RETRIES, exc, wait,
+                attempt, HTTP_MAX_RETRIES, _redact(exc), wait,
             )
             time.sleep(wait)
 
@@ -261,7 +326,7 @@ def _fetch(url: str) -> dict[str, Any]:
                 session.close()
 
     raise RuntimeError(
-        f"All {HTTP_MAX_RETRIES} HTTP attempts failed. Last error: {last_exc}"
+        f"All {HTTP_MAX_RETRIES} HTTP attempts failed. Last error: {_redact(last_exc)}"
     )
 
 
@@ -296,209 +361,170 @@ def _to_dd_mm_yyyy(date_str: str | None) -> str:
 
 def _fetch_for_state(
     arrival_date: str,
-    encoded_date: str,
     state: str,
+    endpoint: Endpoint,
 ) -> list[dict[str, Any]]:
     """
     Fetch all records for a single state on a given date.
 
-    Each state has far fewer than 10 000 records, so a normal offset loop
-    works without hitting the Elasticsearch window ceiling.
+    Raises on HTTP/timeouts (a hard failure). Returns [] when the API reports
+    zero records, so callers can tell "failed" from "empty".
     """
-    from urllib.parse import quote
-
-    encoded_state = quote(state, safe="")
-    state_records: list[dict[str, Any]] = []
-    offset = 0
-
-    # Probe: get the total for this state
-    probe_url = (
-        f"https://api.data.gov.in/resource/{RESOURCE_ID}"
-        f"?api-key={API_KEY}"
-        f"&format=json"
-        f"&limit=1"
-        f"&offset=0"
-        f"&filters%5Barrival_date%5D={encoded_date}"
-        f"&filters%5Bstate.keyword%5D={encoded_state}"  # .keyword = exact term match
-    )
-    probe = _fetch_via_curl(probe_url)
+    base = {
+        "filters[arrival_date]": arrival_date,
+        "filters[state.keyword]": state,   # .keyword = exact term match
+    }
+    probe = _fetch(endpoint.url(limit=1, offset=0, **base))
     state_total: int = int(probe.get("total", 0))
-
     if state_total == 0:
         return []
 
-    logger.debug("  State %-30s  total=%d", f'"{state}"', state_total)
-
+    state_records: list[dict[str, Any]] = []
+    offset = 0
     while True:
         remaining_window = ES_MAX_WINDOW - offset
         if remaining_window <= 0:
-            # Extremely unlikely for a single state, but guard anyway
             logger.warning(
                 "  State %s: ES window reached at offset=%d (%d/%d records collected).",
                 state, offset, len(state_records), state_total,
             )
             break
-
         batch_size = min(PAGE_SIZE, remaining_window)
-
-        url = (
-            f"https://api.data.gov.in/resource/{RESOURCE_ID}"
-            f"?api-key={API_KEY}"
-            f"&format=json"
-            f"&limit={batch_size}"
-            f"&offset={offset}"
-            f"&filters%5Barrival_date%5D={encoded_date}"
-            f"&filters%5Bstate.keyword%5D={encoded_state}"  # .keyword = exact term match
-        )
-
-        response: dict[str, Any] | None = None
-        last_error: Exception | None = None
-
-        for attempt in range(1, 4):
-            try:
-                response = _fetch_via_curl(url)
-                break
-            except Exception as exc:
-                last_error = exc
-                logger.warning(
-                    "  State %s – attempt %d failed (offset=%d): %s. Retrying in 2 s…",
-                    state, attempt, offset, exc,
-                )
-                time.sleep(2)
-
-        if response is None:
-            raise RuntimeError(
-                f"Failed to fetch state '{state}' for {arrival_date} "
-                f"at offset={offset} after 3 attempts: {last_error}"
-            )
-
+        response = _fetch(endpoint.url(limit=batch_size, offset=offset, **base))
         batch: list[dict[str, Any]] = response.get("records", [])
 
-        # If the API silently returns 0 records despite state_total > 0, treat
-        # it as a transient error so the outer retry loop can back off and retry.
+        # API says there is data but returned none: transient, raise so the
+        # state-level retry loop backs off and tries again.
         if not batch and len(state_records) < state_total:
             raise ValueError(
                 f"API returned 0 records for state '{state}' at offset={offset} "
-                f"but total={state_total} (likely rate-limited — will retry)"
+                f"but total={state_total} (likely rate-limited)"
             )
-
         state_records.extend(batch)
-
         if not batch or len(state_records) >= state_total:
             break
-
         offset += len(batch)
-
     return state_records
 
 
-# ---------------------------------------------------------------------------
-# Public scraper function
-# ---------------------------------------------------------------------------
-
-def agmarknet(date: str | None = None) -> list[dict[str, Any]]:
+def _fetch_state_with_retry(
+    arrival_date: str,
+    state: str,
+    endpoint: Endpoint,
+    had_data_before: bool,
+) -> tuple[list[dict[str, Any]], str | None, bool]:
     """
-    Fetch ALL price-arrival records from data.gov.in for the given date.
+    Up to STATE_RETRIES attempts with exponential backoff.
 
-    Calling flow
-    ------------
-    1. **Count probe** — fetch ``limit=1`` to get the global ``total``
-       cheaply without downloading any records.
-    2. If ``total <= ES_MAX_WINDOW`` (10 000), do a single full-page fetch
-       and return immediately.
-    3. Otherwise **fetch per-state** using ``KNOWN_STATES`` — iterate every
-       known Indian state/UT unconditionally.  A cheap ``limit=1`` probe
-       inside each state's fetch returns ``total=0`` for absent states and
-       skips them instantly.  This is safe regardless of ES sort order.
-    4. Merge all per-state results into a single flat list and return.
-
-    Parameters
-    ----------
-    date : str, optional
-        Date in DD/MM/YYYY or YYYY-MM-DD format.  Defaults to today.
-
-    Returns
-    -------
-    list[dict]
-        Raw records as returned by the API (lowercase field names).
+    Returns (records, error, suspicious):
+      error       - set when every attempt raised (HTTP error / timeout).
+      suspicious  - True when the state returned 0 rows on every attempt but
+                    had data the previous day. This is NOT an error.
     """
+    last_error: str | None = None
+    for attempt in range(1, STATE_RETRIES + 1):
+        try:
+            records = _fetch_for_state(arrival_date, state, endpoint)
+            last_error = None
+        except Exception as exc:  # noqa: BLE001 - classify, then retry
+            last_error = _redact(exc)
+            logger.warning(
+                "  State %s attempt %d/%d failed: %s", state, attempt, STATE_RETRIES, last_error
+            )
+            records = []
+        else:
+            if records or not had_data_before:
+                return records, None, False
+            logger.warning(
+                "  State %s returned 0 rows but had data the previous day (attempt %d/%d).",
+                state, attempt, STATE_RETRIES,
+            )
+        if attempt < STATE_RETRIES:
+            time.sleep(STATE_RETRY_BACKOFF_S * (2 ** (attempt - 1)))
+
+    if last_error is not None:
+        return [], last_error, False
+    return [], None, True
+
+
+# ---------------------------------------------------------------------------
+# Public scraper functions
+# ---------------------------------------------------------------------------
+
+def fetch_agmarknet(
+    date: str | None = None,
+    endpoint: Endpoint | None = None,
+    previous_states: set[str] | None = None,
+) -> FetchResult:
+    """
+    Fetch all records for ``date`` from ``endpoint`` and report failures.
+
+    Never skips a failed state silently: failures are returned in
+    ``FetchResult.failed_states`` and the caller must act on them.
+    Raises RuntimeError only when the date-level probe itself fails.
+
+    ``previous_states``: lower-case names of states that had data the day
+    before; an empty result for one of them is retried and then flagged.
+    """
+    endpoint = endpoint or daily_endpoint()
+    previous_states = {s.lower() for s in (previous_states or set())}
     arrival_date = _to_dd_mm_yyyy(date)
-    encoded_date = arrival_date.replace("/", "%2F")
-    logger.info("Fetching Agmarknet data for date: %s", arrival_date)
+    result = FetchResult(date=arrival_date, endpoint=endpoint.name)
+    logger.info("Fetching Agmarknet (%s) data for date: %s", endpoint.name, arrival_date)
 
-    # ── Step 1: count probe (limit=1) — get total cheaply ────────────────
-    count_url = (
-        f"https://api.data.gov.in/resource/{RESOURCE_ID}"
-        f"?api-key={API_KEY}"
-        f"&format=json"
-        f"&limit=1"
-        f"&offset=0"
-        f"&filters%5Barrival_date%5D={encoded_date}"
-    )
+    date_filter = {"filters[arrival_date]": arrival_date}
     try:
-        count_resp = _fetch_via_curl(count_url)
+        count_resp = _fetch(endpoint.url(limit=1, offset=0, **date_filter))
     except Exception as exc:
         raise RuntimeError(
-            f"Failed to probe Agmarknet for {arrival_date}: {exc}"
+            f"Failed to probe Agmarknet ({endpoint.name}) for {arrival_date}: {_redact(exc)}"
         ) from exc
 
     total: int = int(count_resp.get("total", 0))
-    logger.debug("Total Agmarknet records available for %s: %d", arrival_date, total)
-
     if total == 0:
-        logger.warning("No records found for %s", arrival_date)
-        return []
+        logger.warning("No records found for %s (%s endpoint)", arrival_date, endpoint.name)
+        return result
 
-    # ── Step 2: if everything fits in one window, fetch and return ─────────
     if total <= ES_MAX_WINDOW:
-        full_url = (
-            f"https://api.data.gov.in/resource/{RESOURCE_ID}"
-            f"?api-key={API_KEY}"
-            f"&format=json"
-            f"&limit={total}"
-            f"&offset=0"
-            f"&filters%5Barrival_date%5D={encoded_date}"
-        )
-        full_resp = _fetch_via_curl(full_url)
-        records = full_resp.get("records", [])
-        logger.info(
-            "Agmarknet fetch complete for %s — %d record(s) returned (single page)",
-            arrival_date, len(records),
-        )
-        return records
-
-    # ── Step 3: total > 10 000 → per-state fetch using known state list ──────
-    logger.debug(
-        "Total (%d) exceeds ES window (%d). Switching to per-state fetching.",
-        total, ES_MAX_WINDOW,
-    )
-
-    # Iterate the full KNOWN_STATES list instead of discovering states
-    # dynamically from the first 10k rows.  A dynamic query can miss states
-    # whose records happen to fall beyond position 10 000 in the sort order.
-    # The probe inside _fetch_for_state() returns total=0 for states absent
-    # on the requested date, so they are skipped with a single cheap API call.
-
-    all_records: list[dict[str, Any]] = []
+        full = _fetch(endpoint.url(limit=total, offset=0, **date_filter))
+        result.records = full.get("records", [])
+        for rec in result.records:
+            st = rec.get("state") or rec.get("State") or "unknown"
+            result.per_state[st] = result.per_state.get(st, 0) + 1
+        logger.info("Agmarknet %s fetch for %s: %d record(s) (single page)",
+                    endpoint.name, arrival_date, len(result.records))
+        return result
 
     for i, state in enumerate(KNOWN_STATES):
         if i > 0:
-            time.sleep(STATE_DELAY_S)   # avoid API rate-limiting between states
-        try:
-            state_records = _fetch_for_state(arrival_date, encoded_date, state)
-            all_records.extend(state_records)
-            logger.debug(
-                "  State %-30s  fetched=%d  running_total=%d",
-                f'"{state}"', len(state_records), len(all_records),
-            )
-        except Exception as exc:
-            logger.error("Failed to fetch state '%s': %s — skipping.", state, exc)
+            time.sleep(STATE_DELAY_S)
+        records, error, suspicious = _fetch_state_with_retry(
+            arrival_date, state, endpoint, state.lower() in previous_states
+        )
+        if error is not None:
+            result.failed_states[state] = error
+            logger.error("State '%s' FAILED after %d attempts: %s", state, STATE_RETRIES, error)
+            continue
+        if suspicious:
+            result.suspicious_states.append(state)
+        result.per_state[state] = len(records)
+        result.records.extend(records)
 
     logger.info(
-        "Agmarknet fetch complete for %s — %d record(s) returned (per-state, expected ~%d)",
-        arrival_date, len(all_records), total,
+        "Agmarknet %s fetch for %s: %d record(s) (per-state, expected ~%d, %d failed state(s))",
+        endpoint.name, arrival_date, len(result.records), total, len(result.failed_states),
     )
-    return all_records
+    return result
+
+
+def agmarknet(date: str | None = None, endpoint: Endpoint | None = None) -> list[dict[str, Any]]:
+    """
+    Backwards-compatible wrapper returning only the records.
+
+    Failed states are logged at ERROR and are NOT visible to this caller; new
+    code should use ``fetch_agmarknet`` and check ``FetchResult.failed_states``.
+    """
+    return fetch_agmarknet(date, endpoint).records
 
 
 # ---------------------------------------------------------------------------
@@ -506,6 +532,13 @@ def agmarknet(date: str | None = None) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    data = agmarknet()
-    print(json.dumps(data[:5], indent=2))
-    print(f"\n Total records fetched: {len(data)}")
+    # Pipeline options (--backfill START END, --dry-run, ...) live in main.py;
+    # delegate so `python -m markets.agmarknet.run2 --backfill A B` works.
+    import sys
+    if any(a.startswith("--") for a in sys.argv[1:]):
+        import main as _main
+        _main.main()
+    else:
+        data = agmarknet()
+        print(json.dumps(data[:5], indent=2))
+        print(f"\n Total records fetched: {len(data)}")

@@ -27,6 +27,7 @@ import json
 load_dotenv()
 from utils.sources import sources
 from catalog import Catalog, ensure_catalog_indexes
+from utils.price_upsert import upsert_prices
 
 # ─────────────────────────────────────────────
 # CONFIG
@@ -377,7 +378,7 @@ DISTRICT_FIELD = "district"
 # listing (market_commodity_id); crop and mandi come from the listing.
 PRICE_FIELDS = {
     "date", "arrival_quantity", "min_price", "max_price",
-    "modal_price", "ingested_at",
+    "modal_price", "ingested_at", "source_endpoint",
 }
 
 # Compound key that uniquely identifies a market+commodity combo
@@ -433,6 +434,8 @@ def normalise_all(raw_data: dict) -> list[dict]:
                     continue
                 doc["source_state"] = state_key
                 doc["ingested_at"]  = now
+                if payload.get("endpoint"):          # agmarknet only: "daily" | "historical"
+                    doc["source_endpoint"] = payload["endpoint"]
                 documents.append(doc)
             except Exception as exc:
                 skipped_by_state[state_key] = skipped_by_state.get(state_key, 0) + 1
@@ -509,8 +512,12 @@ def upload_to_mongo(
     uri: str     = MONGO_URI,
     db_name: str = DB_NAME,
     run_id: str | None = None,
+    dry_run: bool = False,
 ) -> dict:
     """
+    dry_run: read-only. Nothing is written (listings, prices or catalog names);
+    stats["agmarknet_upsert"] holds what would have been inserted/updated.
+
     For each normalised document:
       1. Upsert the listing (MASTER_COLLECTION, normally "listings") using
          $setOnInsert for its identity fields. state_code, product_id and
@@ -554,8 +561,9 @@ def upload_to_mongo(
     master_coll = db[MASTER_COLLECTION]
     price_coll  = db[PRICE_COLLECTION]
 
-    ensure_indexes(master_coll, price_coll)
-    ensure_catalog_indexes(db)
+    if not dry_run:
+        ensure_indexes(master_coll, price_coll)
+        ensure_catalog_indexes(db)
     catalog = Catalog(db)
     now = datetime.now(tz=timezone.utc)
 
@@ -624,7 +632,7 @@ def upload_to_mongo(
         print(f"[WARN] Skipped {skipped} degenerate record(s) with all-null key fields.")
 
     # ── Step 1: bulk upsert master records ────────────────────────────
-    if master_ops:
+    if master_ops and not dry_run:
         try:
             result = master_coll.bulk_write(master_ops, ordered=False)
             stats["master_upserted"] = result.upserted_count
@@ -672,18 +680,33 @@ def upload_to_mongo(
 
     # ── Step 3: build price upserts using the in-memory id_lookup ─────
     price_ops = []
+    agmarknet_rows: list[dict] = []   # written by utils.price_upsert (upsert + sanity checks)
     now_str   = datetime.now(tz=timezone.utc).isoformat()
     unresolved = 0
 
     for ck, pdocs in price_map.items():
         mc_id = id_lookup.get(ck)
-        if mc_id is None:
+        is_agmarknet = combo_map[ck].get("source_system") == "agmarknet"
+        if mc_id is None and not (dry_run and is_agmarknet):
             unresolved += 1
             continue
 
         for price_doc in pdocs:
             date_val = price_doc.get("date")
             if not date_val:
+                continue
+
+            if is_agmarknet:
+                fk = combo_map[ck]
+                agmarknet_rows.append({
+                    "market_commodity_id": mc_id,
+                    "date": date_val,
+                    "state": fk.get("state"),
+                    "market_name": fk.get("market_name"),
+                    "commodity_name": fk.get("commodity_name"),
+                    "source_endpoint": price_doc.get("source_endpoint"),
+                    **{k: price_doc.get(k) for k in ("arrival_quantity", "min_price", "max_price", "modal_price")},
+                })
                 continue
 
             # Keep null fields explicit so documents have a consistent schema.
@@ -714,8 +737,26 @@ def upload_to_mongo(
     if unresolved:
         print(f"[WARN] {unresolved} combo(s) could not be resolved to a master _id — skipped.")
 
-    # ── Step 4: bulk upsert price records ─────────────────────────────
-    if price_ops:
+    # ── Step 4a: Agmarknet rows: upsert in place with sanity checks ───
+    if agmarknet_rows:
+        from utils.agmarknet_time import today_ist
+        up = upsert_prices(
+            price_coll, agmarknet_rows,
+            now=now, today=today_ist(), run_id=run_id, dry_run=dry_run,
+        )
+        stats["agmarknet_upsert"] = up.to_dict()
+        stats["agmarknet_planned"] = up.planned[:50] if dry_run else []
+        stats["price_upserted"] += up.total("inserted")
+        stats["price_matched"]  += up.total("updated")
+        stats["price_errors"]   += up.write_errors
+        stats["agmarknet_rejected"] = up.total("rejected")
+        print(f"[OK] agmarknet price_records{' (dry-run)' if dry_run else ''} — "
+              f"inserted: {up.total('inserted')}, updated: {up.total('updated')}, "
+              f"unchanged: {up.total('unchanged')}, rejected: {up.total('rejected')}, "
+              f"skipped: {up.total('skipped')}")
+
+    # ── Step 4: bulk upsert price records (all other sources) ─────────
+    if price_ops and not dry_run:
         try:
             result = price_coll.bulk_write(price_ops, ordered=False)
             stats["price_upserted"] = result.upserted_count
@@ -730,7 +771,8 @@ def upload_to_mongo(
                 print(f"       {err}")
 
     # ── Step 5: record names seen; new ones become pending links ─────
-    stats.update(catalog.flush(now))
+    if not dry_run:
+        stats.update(catalog.flush(now))
     stats["unknown_states"] = sorted(catalog.unknown_states)
     print(f"[INFO] Names: {stats['new_crop_names']} new crop name(s), "
           f"{stats['new_mandi_names']} new mandi name(s) waiting for review.")

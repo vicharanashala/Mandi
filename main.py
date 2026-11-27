@@ -50,7 +50,7 @@ from datetime import datetime
 from pathlib import Path
 
 # ── Agmarknet pipeline ────────────────────────────────────────────────────────
-from markets.agmarknet.run2 import agmarknet
+from markets.agmarknet.run2 import agmarknet, fetch_agmarknet
 
 # ── Other-state scrapers ──────────────────────────────────────────────────────
 from markets.othermarkets.run import run_all_scrapers
@@ -142,12 +142,18 @@ async def step2_scrape_agmarknet(date_str: str = "") -> dict:
     try:
         # agmarknet may be async (old httpx-based run.py) or sync (new
         # curl-based run2.py).  Handle both transparently.
-        if asyncio.iscoroutinefunction(agmarknet):
-            records = await agmarknet(date_str or None)
-        else:
-            records = await asyncio.to_thread(agmarknet, date_str or None)
+        res = await asyncio.to_thread(fetch_agmarknet, date_str or None)
+        records = res.records
         logger.info("Agmarknet scrape complete: %d records.", len(records))
-        return {"success": True, "data": records}
+        for st, err in res.failed_states.items():
+            logger.error("Agmarknet state %s failed: %s", st, err)
+        return {
+            "success": True,
+            "data": records,
+            "endpoint": res.endpoint,
+            "failed_states": res.failed_states,       # surfaced in the exit code, not skipped
+            "suspicious_states": res.suspicious_states,
+        }
     except Exception as exc:
         logger.error("Agmarknet scrape failed: %s", exc)
         return {
@@ -300,7 +306,7 @@ def step6_upload(merged: dict, run_id: str | None = None) -> tuple[int, dict, li
 # MAIN async pipeline
 # ─────────────────────────────────────────────────────────────────────────────
 
-async def run_pipeline(date_str: str = "", skip_agmarknet: bool = False) -> None:
+async def run_pipeline(date_str: str = "", skip_agmarknet: bool = False) -> int:
     """
     Execute the full end-to-end pipeline:
     1. (Removed) Agmarknet filter refresh — no longer needed with data.gov.in API
@@ -359,6 +365,12 @@ async def run_pipeline(date_str: str = "", skip_agmarknet: bool = False) -> None
     # Record the run and its problems for the review website (never raises)
     save_run(merged, docs, upload_stats, started_at=start, date_str=date_str, run_id=run_id)
 
+    failed_states = (agmarknet_result or {}).get("failed_states") or {}
+    if failed_states:
+        logger.error("Agmarknet states that could not be fetched: %s", sorted(failed_states))
+    if upload_stats.get("error"):
+        failed_states = {**failed_states, "upload": upload_stats["error"]}
+
     # Step 7 — Send email notification with complete run details
     try:
         send_cron_notification(
@@ -372,12 +384,19 @@ async def run_pipeline(date_str: str = "", skip_agmarknet: bool = False) -> None
     except Exception as email_exc:
         logger.error("Failed to send cron email notification: %s", email_exc)
 
+    return 1 if failed_states else 0
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
-def main() -> None:
+def _parse_day(text: str):
+    from datetime import date as _d
+    return _d.fromisoformat(text)
+
+
+def main(argv: list[str] | None = None) -> None:
     import argparse
     parser = argparse.ArgumentParser(description="APMC Mandi Scraper Pipeline")
     parser.add_argument("--date", type=str, default="", help="Date string (DD/MM/YYYY or YYYY-MM-DD)")
@@ -386,12 +405,36 @@ def main() -> None:
         action="store_true",
         help="Skip Agmarknet filter refresh and scrape for testing",
     )
-    args = parser.parse_args()
+    parser.add_argument("--backfill", nargs=2, metavar=("START", "END"),
+                        help="Agmarknet only: re-fetch and upsert START..END (YYYY-MM-DD)")
+    parser.add_argument("--morning", action="store_true",
+                        help="Agmarknet only: re-fetch the previous LOOKBACK_DAYS days (historical endpoint)")
+    parser.add_argument("--agmarknet-only", action="store_true",
+                        help="Agmarknet only: today's date on the daily endpoint, upserted in place")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Agmarknet jobs only: print what would be inserted/updated, write nothing")
+    args = parser.parse_args(argv)
+
+    if args.dry_run and not (args.backfill or args.morning or args.agmarknet_only):
+        parser.error("--dry-run only applies to --backfill, --morning and --agmarknet-only")
 
     try:
-        asyncio.run(run_pipeline(date_str=args.date, skip_agmarknet=args.skip_agmarknet))
+        if args.backfill or args.morning or args.agmarknet_only:
+            from markets.agmarknet import job
+            if args.backfill:
+                result = job.run_backfill(_parse_day(args.backfill[0]), _parse_day(args.backfill[1]), args.dry_run)
+            elif args.morning:
+                result = job.run_morning(args.dry_run)
+            else:
+                result = job.run_daily(args.dry_run)
+            sys.exit(result.exit_code)
+        rc = asyncio.run(run_pipeline(date_str=args.date, skip_agmarknet=args.skip_agmarknet))
+        if rc:
+            sys.exit(rc)
     except KeyboardInterrupt:
         logger.warning("Pipeline interrupted by user (KeyboardInterrupt).")
+    except SystemExit:
+        raise
     except Exception as exc:
         logger.critical("Pipeline crashed: %s", exc)
         try:

@@ -385,3 +385,29 @@ docker run --rm -e MONGO_URI=... -e MANDI_DB_NAME=PriceV2 -e MASTER_COLLECTION=l
 ```bash
 TEST_MONGO_URI=mongodb://127.0.0.1:27017 pytest tests     # v2 tests need a throwaway MongoDB
 ```
+
+## Agmarknet: lookback, backfill and in-place updates
+
+Prices are upserted on `(market_commodity_id, date)`: later runs update min/max/modal/arrival in
+place (`updated_at`, `revision` bump only when a value changes; `ingested_at` stays first-seen).
+Each row records `source_endpoint` (`daily` or `historical`); historical wins for dates before today (IST).
+Rows with null/zero/negative prices, `min > modal` or `modal > max` are rejected and counted.
+
+```
+python main.py --agmarknet-only            # today, daily endpoint (intraday / end-of-day runs)
+python main.py --morning                   # previous LOOKBACK_DAYS days, historical endpoint
+python main.py --backfill 2026-11-10 2026-11-26
+python main.py --backfill 2026-11-19 2026-11-20 --dry-run   # print changes, write nothing
+python -m markets.agmarknet.run2 --backfill 2026-11-10 2026-11-26   # same thing
+```
+
+The process exits non-zero if any state or date could not be fetched.
+
+| Setting | Purpose |
+|---|---|
+| `DATA_GOV_IN_API_KEY` | daily endpoint key (required; no default) |
+| `AGMARKNET_HIST_RESOURCE_ID`, `AGMARKNET_HIST_API_KEY` | historical resource; key falls back to the daily key |
+| `LOOKBACK_DAYS` | days re-fetched by `--morning` (default 3) |
+| `AGMARKNET_STATE_RETRIES`, `AGMARKNET_STATE_RETRY_BACKOFF` | per-state retries (3) and base backoff seconds (5, doubling) |
+| `MONITOR_WEBHOOK_URL` | optional Slack-compatible webhook for the per-state summary |
+| `MONITOR_DROP_THRESHOLD` (0.5), `MONITOR_FINAL_HOUR_IST` (23) | drop warning threshold; hour after which today's counts are compared |

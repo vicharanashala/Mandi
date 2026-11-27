@@ -111,6 +111,7 @@ jobs:
             -e ALL_MANDI_COLLECTION="${{ vars.ALL_MANDI_COLLECTION || secrets.ALL_MANDI_COLLECTION }}" \
             -e EMAIL_PASS="${{ secrets.EMAIL_PASS }}" \
             -e NOTIFICATION_EMAIL="${{ vars.NOTIFICATION_EMAIL || secrets.NOTIFICATION_EMAIL }}" \
+            -e DATA_GOV_IN_API_KEY="${{ secrets.DATA_GOV_IN_API_KEY }}" \
             -e AGMARKNET_CONCURRENCY=2 \
             -e AGMARKNET_PAGE_DELAY=2.0 \
             -e AGMARKNET_HTTP_RETRIES=6 \

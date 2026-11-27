@@ -1,0 +1,102 @@
+name: v2 - Agmarknet (scheduled upsert)
+
+# ------------------------------------------------------------------------------
+# Re-fetches Agmarknet so late mandis and revised prices are picked up, and writes
+# them in place (upsert on market_commodity_id + date).
+#
+#   mode daily    today on the daily endpoint, run 3 times a day:
+#                 14:00 IST (08:30 UTC), 19:00 IST (13:30 UTC), 23:30 IST (18:00 UTC)
+#   mode morning  previous LOOKBACK_DAYS days on the historical endpoint,
+#                 06:00 IST (00:30 UTC)
+#   mode backfill manual: START..END (YYYY-MM-DD)
+#
+# The existing 22:00 UTC full run is unchanged and not defined here.
+# Scheduled workflows only fire from the default branch.
+#
+# The job fails (non-zero exit) if any state/date could not be fetched.
+#
+# Secrets:   MONGO_URI, DATA_GOV_IN_API_KEY, AGMARKNET_HIST_API_KEY (optional, falls
+#            back to DATA_GOV_IN_API_KEY), MONITOR_WEBHOOK_URL (optional, Slack-compatible)
+# Variables: MANDI_DB_NAME, V2_COLLECTION_PREFIX, AGMARKNET_HIST_RESOURCE_ID,
+#            LOOKBACK_DAYS (optional, default 3)
+# ------------------------------------------------------------------------------
+
+on:
+  schedule:
+    - cron: '30 0 * * *'    # 06:00 IST  morning lookback
+    - cron: '30 8 * * *'    # 14:00 IST  daily
+    - cron: '30 13 * * *'   # 19:00 IST  daily
+    - cron: '0 18 * * *'    # 23:30 IST  daily (end-of-day)
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: daily | morning | backfill
+        default: daily
+        type: choice
+        options: [daily, morning, backfill]
+      start:
+        description: Backfill start (YYYY-MM-DD)
+        required: false
+      end:
+        description: Backfill end (YYYY-MM-DD)
+        required: false
+      dry_run:
+        description: Print what would change, write nothing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v2-scrape            # same group as v2-scrape.yml: never two writers at once
+  cancel-in-progress: false
+
+jobs:
+  agmarknet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      MODE: ${{ github.event_name == 'schedule' && (github.event.schedule == '30 0 * * *' && 'morning' || 'daily') || inputs.mode }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+      START: ${{ inputs.start }}
+      END: ${{ inputs.end }}
+      MONGO_URI: ${{ secrets.MONGO_URI }}
+      MANDI_DB_NAME: ${{ vars.MANDI_DB_NAME || secrets.MANDI_DB_NAME }}
+      V2_COLLECTION_PREFIX: ${{ vars.V2_COLLECTION_PREFIX || secrets.V2_COLLECTION_PREFIX }}
+      DATA_GOV_IN_API_KEY: ${{ secrets.DATA_GOV_IN_API_KEY }}
+      AGMARKNET_HIST_API_KEY: ${{ secrets.AGMARKNET_HIST_API_KEY }}
+      AGMARKNET_HIST_RESOURCE_ID: ${{ vars.AGMARKNET_HIST_RESOURCE_ID || secrets.AGMARKNET_HIST_RESOURCE_ID }}
+      LOOKBACK_DAYS: ${{ vars.LOOKBACK_DAYS || '3' }}
+      MONITOR_WEBHOOK_URL: ${{ secrets.MONITOR_WEBHOOK_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check config
+        run: |
+          for v in MONGO_URI MANDI_DB_NAME V2_COLLECTION_PREFIX DATA_GOV_IN_API_KEY; do
+            if [ -z "${!v}" ]; then echo "::error title=missing config::$v is empty"; exit 1; fi
+          done
+          if [ "$MODE" != "daily" ] && [ -z "$AGMARKNET_HIST_RESOURCE_ID" ]; then
+            echo "::error title=missing config::AGMARKNET_HIST_RESOURCE_ID is empty"; exit 1
+          fi
+          if [ "$MODE" = "backfill" ] && { [ -z "$START" ] || [ -z "$END" ]; }; then
+            echo "::error title=missing input::backfill needs start and end"; exit 1
+          fi
+      - name: Build image
+        run: docker build -t mandi-v2 .
+      - name: Run
+        run: |
+          args=()
+          [ "$DRY_RUN" = "true" ] && args+=(--dry-run)
+          case "$MODE" in
+            daily)    args+=(--agmarknet-only) ;;
+            morning)  args+=(--morning) ;;
+            backfill) args+=(--backfill "$START" "$END") ;;
+          esac
+          docker run --rm \
+            -e MONGO_URI -e MANDI_DB_NAME -e V2_COLLECTION_PREFIX \
+            -e DATA_GOV_IN_API_KEY -e AGMARKNET_HIST_API_KEY -e AGMARKNET_HIST_RESOURCE_ID \
+            -e LOOKBACK_DAYS -e MONITOR_WEBHOOK_URL \
+            -e AGMARKNET_HTTP_RETRIES=6 -e AGMARKNET_BACKOFF_BASE=15 \
+            -e AGMARKNET_CONNECT_TIMEOUT=60 -e AGMARKNET_READ_TIMEOUT=180 -e AGMARKNET_STATE_DELAY=1.0 \
+            mandi-v2 python main.py "${args[@]}"
