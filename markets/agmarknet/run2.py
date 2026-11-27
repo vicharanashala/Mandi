@@ -75,7 +75,11 @@ API_KEY = os.getenv("DATA_GOV_IN_API_KEY", "")
 
 # Historical endpoint (same API, different resource). Required only when the
 # historical client is used.
-HIST_RESOURCE_ID = os.getenv("AGMARKNET_HIST_RESOURCE_ID", "")
+# Default: data.gov.in "Variety-wise Daily Market Prices Data of Commodity" (public id, holds past
+# dates; capitalised field names, no arrival quantity). Override to use another resource.
+HIST_RESOURCE_ID = os.getenv("AGMARKNET_HIST_RESOURCE_ID", "35985678-0d79-46b4-9ed6-6f13308a1d24")
+HIST_DATE_FIELD = os.getenv("AGMARKNET_HIST_DATE_FIELD", "Arrival_Date")
+HIST_STATE_FIELD = os.getenv("AGMARKNET_HIST_STATE_FIELD", "State")
 HIST_API_KEY = os.getenv("AGMARKNET_HIST_API_KEY", "")   # falls back to DATA_GOV_IN_API_KEY
 API_BASE_URL = os.getenv("AGMARKNET_BASE_URL", "https://api.data.gov.in/resource")
 
@@ -166,6 +170,8 @@ class Endpoint:
     name: str
     resource_id: str
     api_key: str = field(repr=False, default="")   # repr=False: never printed
+    date_field: str = "arrival_date"               # filter field names differ per resource
+    state_field: str = "state.keyword"             # (a wrong name is silently ignored by the API)
 
     def url(self, **params: Any) -> str:
         if not self.api_key:
@@ -184,7 +190,8 @@ def daily_endpoint() -> Endpoint:
 
 
 def historical_endpoint() -> Endpoint:
-    return Endpoint("historical", HIST_RESOURCE_ID, HIST_API_KEY or API_KEY)
+    return Endpoint("historical", HIST_RESOURCE_ID, HIST_API_KEY or API_KEY,
+                    HIST_DATE_FIELD, HIST_STATE_FIELD)
 
 
 @dataclass
@@ -371,8 +378,8 @@ def _fetch_for_state(
     zero records, so callers can tell "failed" from "empty".
     """
     base = {
-        "filters[arrival_date]": arrival_date,
-        "filters[state.keyword]": state,   # .keyword = exact term match
+        f"filters[{endpoint.date_field}]": arrival_date,
+        f"filters[{endpoint.state_field}]": state,
     }
     probe = _fetch(endpoint.url(limit=1, offset=0, **base))
     state_total: int = int(probe.get("total", 0))
@@ -468,11 +475,14 @@ def fetch_agmarknet(
     """
     endpoint = endpoint or daily_endpoint()
     previous_states = {s.lower() for s in (previous_states or set())}
+    if not date:
+        from utils.agmarknet_time import today_ist
+        date = today_ist().strftime("%d/%m/%Y")      # Agmarknet dates are Indian calendar dates
     arrival_date = _to_dd_mm_yyyy(date)
     result = FetchResult(date=arrival_date, endpoint=endpoint.name)
     logger.info("Fetching Agmarknet (%s) data for date: %s", endpoint.name, arrival_date)
 
-    date_filter = {"filters[arrival_date]": arrival_date}
+    date_filter = {f"filters[{endpoint.date_field}]": arrival_date}
     try:
         count_resp = _fetch(endpoint.url(limit=1, offset=0, **date_filter))
     except Exception as exc:
@@ -484,6 +494,16 @@ def fetch_agmarknet(
     if total == 0:
         logger.warning("No records found for %s (%s endpoint)", arrival_date, endpoint.name)
         return result
+
+    # The daily resource ignores the date filter for past dates (it always returns the
+    # current day), and a wrongly-cased filter name is ignored too. Never load rows
+    # that are not for the date that was asked for.
+    sample = (count_resp.get("records") or [{}])[0]
+    got = sample.get("arrival_date") or sample.get("Arrival_Date")
+    if got and got != arrival_date:
+        raise RuntimeError(
+            f"{endpoint.name} endpoint ignored the date filter: asked {arrival_date}, got {got}"
+        )
 
     if total <= ES_MAX_WINDOW:
         full = _fetch(endpoint.url(limit=total, offset=0, **date_filter))
@@ -510,6 +530,11 @@ def fetch_agmarknet(
         result.per_state[state] = len(records)
         result.records.extend(records)
 
+    missing = total - len(result.records)
+    if not result.failed_states and missing > max(20, total // 500):
+        # Every listed state succeeded but rows are unaccounted for: a state name we do
+        # not list. Fail loudly rather than load a partial day.
+        result.failed_states["(unlisted states)"] = f"fetched {len(result.records)} of {total} rows"
     logger.info(
         "Agmarknet %s fetch for %s: %d record(s) (per-state, expected ~%d, %d failed state(s))",
         endpoint.name, arrival_date, len(result.records), total, len(result.failed_states),

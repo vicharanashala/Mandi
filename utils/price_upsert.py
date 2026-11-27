@@ -64,6 +64,10 @@ def _day(d: datetime | date) -> date:
     return d.date() if isinstance(d, datetime) else d
 
 
+def _rank(row: dict) -> tuple:
+    return (row["modal_price"], row["max_price"], row["min_price"])
+
+
 def decide(existing: dict | None, new: dict, today: date) -> tuple[str, dict]:
     """
     Returns (action, fields_to_set).
@@ -157,14 +161,22 @@ def upsert_prices(
                     f"modal={row.get('modal_price')}"
                 )
             continue
-        key = (row.get("market_commodity_id"), row["date"], None if row.get("market_commodity_id") else id(row))
+        # Listings that do not exist yet (dry-run only) are identified by their name key.
+        ident = row.get("market_commodity_id") or (row.get("state"), row.get("market_name"),
+                                                   row.get("commodity_name"), row.get("variety"))
+        key = (ident, row["date"], None if row.get("market_commodity_id") else "new")
         if key in good:
-            bump(row, "skipped")     # same listing+date twice in one batch (e.g. two grades): last wins
+            # Same listing+date twice in one batch (e.g. several grades; the listing key has no
+            # grade). Keep a deterministic winner so API ordering can never cause flapping.
+            bump(row, "skipped")
+            if _rank(row) <= _rank(good[key]):
+                continue
         good[key] = row
 
     # 2. load existing rows for the keys involved
     by_date: dict[datetime, list] = defaultdict(list)
-    for (mc_id, d, _), row in good.items():
+    for (_, d, _), row in good.items():
+        mc_id = row.get("market_commodity_id")
         if mc_id is not None:
             by_date[d].append(mc_id)
     existing: dict[tuple, dict] = {}
@@ -175,7 +187,8 @@ def upsert_prices(
 
     # 3. decide
     ops = []
-    for (mc_id, d, _), row in good.items():
+    for (_, d, _), row in good.items():
+        mc_id = row.get("market_commodity_id")
         old = existing.get((mc_id, d)) if mc_id is not None else None
         action, values = decide(old, row, today)
         if action == "skipped_historical_wins":

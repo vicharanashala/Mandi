@@ -22,7 +22,8 @@ def fast(monkeypatch):
     monkeypatch.setattr(run2.time, "sleep", sleeps.append)
     monkeypatch.setattr(run2, "KNOWN_STATES", ["Aaa", "Bbb", "Ccc"])
     monkeypatch.setattr(run2, "STATE_DELAY_S", 0)
-    monkeypatch.setattr(run2, "_fetch", lambda url: {"total": 20000})   # > ES window -> per-state path
+    monkeypatch.setattr(run2, "ES_MAX_WINDOW", 2)                       # force the per-state path
+    monkeypatch.setattr(run2, "_fetch", lambda url: {"total": 3})
     return sleeps
 
 
@@ -166,3 +167,32 @@ def test_missing_key_or_resource_id_is_a_clear_error():
 def test_no_hardcoded_key_in_source():
     src = (Path(run2.__file__)).read_text()
     assert "579b464d" not in src
+
+
+# ── date filter guard, completeness, per-endpoint filter names ───────────────
+def test_fails_when_api_ignores_the_date_filter(monkeypatch):
+    monkeypatch.setattr(run2, "_fetch", lambda url: {"total": 50, "records": [{"arrival_date": "27/11/2026"}]})
+    with pytest.raises(RuntimeError, match="ignored the date filter"):
+        run2.fetch_agmarknet("19/11/2026", EP)
+
+
+def test_unlisted_states_are_reported_not_dropped(monkeypatch):
+    monkeypatch.setattr(run2, "_fetch", lambda url: {"total": 3000})
+    monkeypatch.setattr(run2, "_fetch_for_state", lambda d, s, e: [rec(s)])
+    res = run2.fetch_agmarknet("19/11/2026", EP)
+    assert "(unlisted states)" in res.failed_states and not res.ok
+
+
+def test_filter_field_names_are_per_endpoint():
+    seen = []
+    daily = run2.Endpoint("daily", "r", "k")
+    hist = run2.Endpoint("historical", "r", "k", "Arrival_Date", "State")
+    for ep in (daily, hist):
+        seen.append(ep.url(**{f"filters[{ep.date_field}]": "x", f"filters[{ep.state_field}]": "y"}))
+    assert "filters%5Barrival_date%5D" in seen[0] and "filters%5Bstate.keyword%5D" in seen[0]
+    assert "filters%5BArrival_Date%5D" in seen[1] and "filters%5BState%5D" in seen[1]
+
+
+def test_historical_defaults_use_capitalised_fields():
+    ep = run2.historical_endpoint()
+    assert (ep.date_field, ep.state_field) == ("Arrival_Date", "State")

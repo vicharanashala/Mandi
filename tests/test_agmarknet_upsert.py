@@ -176,3 +176,20 @@ def test_dry_run_writes_nothing_but_reports():
 def test_decide_is_pure_unchanged():
     old = dict(min_price=10, max_price=30, modal_price=20, arrival_quantity=None, source_endpoint="daily")
     assert decide(old, row(), TODAY)[0] == "unchanged"
+
+
+def test_dry_run_dedupes_listings_that_do_not_exist_yet():
+    c = FakeColl()
+    new = lambda **k: {**row(mc=None, **k), "variety": "other"}
+    res = run(c, [new(mn=10, md=20, mx=30), new(mn=11, md=21, mx=31), new(state="goa")], dry_run=True)
+    assert res.total("inserted") == 2 and res.total("skipped") == 1     # same listing+date twice -> one
+
+
+def test_duplicate_winner_does_not_depend_on_input_order():
+    a, b = row(mn=10, md=20, mx=30), row(mn=11, md=21, mx=31)
+    for rows in ([a, b], [b, a]):
+        c = FakeColl()
+        run(c, rows)
+        assert c.docs[(1, D)]["modal_price"] == 21
+        res = run(c, list(reversed(rows)))
+        assert res.total("updated") == 0 and c.docs[(1, D)]["revision"] == 1

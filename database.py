@@ -704,6 +704,7 @@ def upload_to_mongo(
                     "state": fk.get("state"),
                     "market_name": fk.get("market_name"),
                     "commodity_name": fk.get("commodity_name"),
+                    "variety": fk.get("variety"),
                     "source_endpoint": price_doc.get("source_endpoint"),
                     **{k: price_doc.get(k) for k in ("arrival_quantity", "min_price", "max_price", "modal_price")},
                 })
