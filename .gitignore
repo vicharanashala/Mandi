@@ -128,3 +128,7 @@ npm-debug.log*
 # =========================
 # poetry.lock
 # Pipfile.lock
+# review-app (Next.js) lives here; the rules above are meant for the scraper
+!/review-app/**/*.json
+!/review-app/**/data/
+!/review-app/**/data/**
