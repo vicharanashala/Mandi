@@ -32,6 +32,7 @@ jobs:
             -e MANDI_DB_NAME_ANNAM="${{ secrets.MANDI_DB_NAME_ANNAM }}" \
             -e COLLECTION_ANNAM="${{ secrets.COLLECTION_ANNAM }}" \
             -e ALL_MANDI_COLLECTION="${{ secrets.ALL_MANDI_COLLECTION }}" \
+            -e DATA_GOV_IN_API_KEY="${{ secrets.DATA_GOV_IN_API_KEY }}" \
             -e AGMARKNET_CONCURRENCY=1 \
             -e AGMARKNET_PAGE_DELAY=3.0 \
             -e AGMARKNET_HTTP_RETRIES=6 \
@@ -67,6 +68,7 @@ jobs:
             -e MANDI_DB_NAME_ANNAM="${{ secrets.MANDI_DB_NAME_ANNAM }}" \
             -e COLLECTION_ANNAM="${{ secrets.COLLECTION_ANNAM }}" \
             -e ALL_MANDI_COLLECTION="${{ secrets.ALL_MANDI_COLLECTION }}" \
+            -e DATA_GOV_IN_API_KEY="${{ secrets.DATA_GOV_IN_API_KEY }}" \
             -e AGMARKNET_CONCURRENCY=2 \
             -e AGMARKNET_PAGE_DELAY=2.0 \
             -e AGMARKNET_HTTP_RETRIES=6 \

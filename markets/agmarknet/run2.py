@@ -43,6 +43,7 @@ Record schema (new API – lowercase field names)
 import json
 import logging
 import os
+import re
 import random
 import time
 from datetime import date as date_type
@@ -67,10 +68,14 @@ RESOURCE_ID = os.getenv(
     "AGMARKNET_RESOURCE_ID",
     "9ef84268-d588-465a-a308-a864a43d0070",   # updated resource ID
 )
-API_KEY = os.getenv(
-    "DATA_GOV_IN_API_KEY",
-    "579b464db66ec23bdd0000019caa65074d924b6d6b8473dc337b0bca",
-)
+# Secret: comes from the environment only, never from the source.
+API_KEY = os.getenv("DATA_GOV_IN_API_KEY", "").strip()
+
+
+def _redact(text: Any) -> str:
+    """Hide the API key: request errors quote the full URL, and these strings reach logs, emails and the database."""
+    return re.sub(r"(api-key=)[^&\s'\")]+", r"\1***", str(text))
+
 
 # Elasticsearch hard ceiling: offset + limit must NOT exceed ES_MAX_WINDOW.
 # Requests violating this return a query_phase_execution_exception error.
@@ -237,8 +242,8 @@ def _fetch(url: str) -> dict[str, Any]:
             # Do not burn the full retry budget on permanent client errors.
             if status is not None and 400 <= status < 500 and status != 429:
                 raise RuntimeError(
-                    f"Agmarknet HTTP {status} (non-retryable): {exc}"
-                ) from exc
+                    f"Agmarknet HTTP {status} (non-retryable): {_redact(exc)}"
+                ) from None
             wait = _backoff_seconds(attempt, connection_drop=status == 429)
             logger.warning(
                 "HTTP %s on attempt %d/%d — sleeping %.1f s before retry.",
@@ -252,7 +257,7 @@ def _fetch(url: str) -> dict[str, Any]:
             wait = _backoff_seconds(attempt, connection_drop=drop)
             logger.warning(
                 "HTTP error on attempt %d/%d (%s) — sleeping %.1f s before retry.",
-                attempt, HTTP_MAX_RETRIES, exc, wait,
+                attempt, HTTP_MAX_RETRIES, _redact(exc), wait,
             )
             time.sleep(wait)
 
@@ -261,7 +266,7 @@ def _fetch(url: str) -> dict[str, Any]:
                 session.close()
 
     raise RuntimeError(
-        f"All {HTTP_MAX_RETRIES} HTTP attempts failed. Last error: {last_exc}"
+        f"All {HTTP_MAX_RETRIES} HTTP attempts failed. Last error: {_redact(last_exc)}"
     )
 
 
@@ -422,6 +427,8 @@ def agmarknet(date: str | None = None) -> list[dict[str, Any]]:
     list[dict]
         Raw records as returned by the API (lowercase field names).
     """
+    if not API_KEY:
+        raise RuntimeError("DATA_GOV_IN_API_KEY is not set")
     arrival_date = _to_dd_mm_yyyy(date)
     encoded_date = arrival_date.replace("/", "%2F")
     logger.info("Fetching Agmarknet data for date: %s", arrival_date)
