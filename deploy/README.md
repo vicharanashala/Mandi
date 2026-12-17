@@ -19,7 +19,7 @@ git clone https://github.com/vicharanashala/Mandi.git
 cd Mandi/deploy
 cp env.example .env      # fill in MONGO_URI and DATA_GOV_IN_API_KEY
 ./check.sh                # tests the server, database and key
-docker compose up -d      # starts it; it keeps running and restarts after a reboot
+docker compose up -d --build   # builds the image from this repo (a few minutes the first time) and starts it
 docker compose logs -f    # watch it
 ```
 
@@ -33,7 +33,7 @@ docker compose logs -f    # watch it
 |---|---|
 | Watch the log | `docker compose logs -f` |
 | Run once now | `docker compose restart` |
-| Update to the newest published image | `docker compose pull && docker compose up -d` |
+| Update to the newest code | `git pull && docker compose up -d --build` |
 | Stop | `docker compose down` |
 | Change the interval | `SCRAPE_INTERVAL_SECONDS` in `.env` (seconds, default 10800), then `docker compose up -d` |
 | Keep only recent prices | Set `RETENTION_DAYS=15` in `.env` (off by default). After each successful run, price rows older than that are deleted for good, so **back up first** (`mongodump` of the price collection) and preview with `python maintenance/prune_prices.py --days 15` |
@@ -43,8 +43,7 @@ Every run logs `=== scrape finished with exit code N`: **0** means every source 
 ## Notes
 
 - `.env` holds secrets and is ignored by git. Never commit it.
-- The image is built and published by the `v2 - Test, Build & Push image` workflow on every push to `feat/catalog-v2` (tags `v2-latest` and `v2-<commit>`). To pin a version, set `MANDI_IMAGE=vicharanashala/mandi-scrapping:v2-<commit>` in `.env`.
-- Moving v2 into `main` changes the image name. Update `MANDI_IMAGE` then.
+- The image is built on the server from this repo, so nothing is pulled from Docker Hub. To run an older version, `git checkout <commit>` and run `docker compose up -d --build`. The root `.dockerignore` keeps `.env`, `.git` and the review app out of the image.
 - Email summaries: set `NOTIFICATION_EMAIL` and `EMAIL_PASS`. Leave them empty to turn them off.
 
 ## If something is wrong

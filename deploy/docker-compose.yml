@@ -2,14 +2,16 @@
 #
 #   cp env.example .env     # fill it in
 #   ./check.sh               # test the server first
-#   docker compose up -d     # start it; it keeps running and restarts after a reboot
+#   docker compose up -d --build   # build the image from this repo and start it; it restarts after a reboot
 #
 # Needs an Indian server: most Indian government sites block foreign addresses (GitHub's included).
 services:
   scraper:
-    image: ${MANDI_IMAGE:-vicharanashala/mandi-scrapping:v2-latest}
+    build:                       # built from this repo, so no Docker Hub image is needed
+      context: ..
+      dockerfile: Dockerfile
+    image: mandi-scraper:local
     container_name: mandi-scraper
-    pull_policy: always          # `docker compose up -d` takes the newest published image
     restart: unless-stopped
     env_file: .env
     volumes:

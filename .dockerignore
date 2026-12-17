@@ -1,0 +1,11 @@
+# Keep secrets and bulk out of the image (deploy/docker-compose.yml builds from the repo root).
+.git
+.github
+review-app
+deploy
+**/.env
+**/.env.*
+**/__pycache__
+**/*.pyc
+final_data.json
+*.log
