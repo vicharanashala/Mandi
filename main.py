@@ -312,15 +312,20 @@ def apply_retention(upload_stats: dict) -> dict | None:
     Optional retention: keep only the last RETENTION_DAYS days of prices.
 
     Off unless RETENTION_DAYS is set, and skipped when this run saved no prices
-    (a dead scraper must not empty the table).  Never raises: a failure here
-    must not change the run's result.
+    (a dead scraper must not empty the table).  "Saved" means new rows plus rows
+    that were already there and got updated: a re-run over data that is already
+    stored inserts nothing new but is still a healthy run.  Never raises: a
+    failure here must not change the run's result.
     """
     try:
         keep_days = int(os.getenv("RETENTION_DAYS", "0") or 0)
-        if keep_days > 0 and upload_stats.get("price_upserted", 0) > 0:
+        saved = upload_stats.get("price_upserted", 0) + upload_stats.get("price_matched", 0)
+        if keep_days > 0 and saved > 0:
             result = prune_old_prices(keep_days, dry_run=False)
             logger.info("Retention: %s", result)
             return result
+        if keep_days > 0:
+            logger.warning("Retention skipped: this run saved no prices")
     except Exception as exc:
         logger.error("Retention step failed (run result unchanged): %s", exc)
     return None

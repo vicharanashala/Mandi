@@ -100,7 +100,14 @@ def test_hook_deletes_for_real_when_enabled(monkeypatch):
 
 def test_hook_skipped_when_the_run_saved_no_prices(monkeypatch):
     assert _hook(monkeypatch, "15", {"price_upserted": 0})[1] == []
+    assert _hook(monkeypatch, "15", {"price_upserted": 0, "price_matched": 0})[1] == []
     assert _hook(monkeypatch, "15", {})[1] == []
+
+
+def test_hook_runs_on_a_rerun_that_only_updated_existing_rows(monkeypatch):
+    # Nothing new inserted, but 31,113 existing rows were matched: a healthy run.
+    result, calls = _hook(monkeypatch, "15", {"price_upserted": 0, "price_matched": 31113})
+    assert calls == [(15, False)] and result == {"deleted": 1}
 
 
 def test_hook_never_raises(monkeypatch):
